@@ -73,7 +73,15 @@ et les envoie à la montre via la **Wearable DataLayer API** (`play-services-wea
   `/reply` (MessageClient : « id du chemin\ntexte ») ; `ReplyListenerService` (téléphone) remplit le
   `RemoteInput` et déclenche l'action, comme Android Auto, puis accuse `/reply/ok|fail`. Vérifié le
   2026-10-19 avec Messages (SMS). Une notif mise à jour dont le dernier message est le sien (sans
-  `sender` ni `sender_person`) n'est pas relayée : c'est l'écho de sa réponse
+  `sender` ni `sender_person`) n'est pas relayée : c'est l'écho de sa réponse.
+  Zones d'appui des réponses et du bouton › / ✕ coupées à mi-chemin (`replyCloseSplitY`) : un appui
+  sur le haut de l'anneau envoyait « Non » ou « OK ». Vérifié le 01/12/2026, rien n'est parti
+- **Tester la bulle sans SMS** : `notify.mobile_app_cph2609` avec `data: actions: [{action: REPLY}]`
+  donne une notif avec réponses rapides, **à condition d'un canal d'importance haute**
+  (`channel: Test montre`, `importance: high`). Sur le canal par défaut de l'appli HA (« general »,
+  importance 2 = silencieuse), elle n'arrive pas à notre écoute : les notifs silencieuses ne lui
+  sont pas livrées (aucun filtre dans le code ni dans `dumpsys notification`), elles ne réveillent
+  donc jamais la montre. Le push HA peut aussi mettre plusieurs minutes à arriver
 - Les petites icônes sont teintées en blanc côté téléphone (silhouettes : celle de Messages sortait
   noire sur noir), sauf une icône pleine (> 85 % opaque) gardée en couleurs : Google Horloge donne
   son icône d'appli, qui sortait en carré blanc
