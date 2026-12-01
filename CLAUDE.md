@@ -152,7 +152,11 @@ envoyer aux montres »), qu'aucune autre appli ne peut retirer, et Google Horlog
 - Appui : `/action` « id du chemin\nrang\nlibellé » ; `ReplyListenerService` vérifie le libellé et
   envoie le `PendingIntent` de l'action, accuse `/action/ok|fail` (échec : « Réessayer »). L'arrêt
   supprime la notif, donc l'élément DataLayer, ce qui ferme l'écran. Vérifié le 17/11/2026 : arrêt
-  par un appui hors du bouton, notif disparue du téléphone en moins d'1 s.
+  par un appui hors du bouton, notif disparue du téléphone en moins d'1 s. L'arrêt ne touche que
+  l'alarme qui sonne : deux alarmes à 3 min d'écart, la première arrêtée depuis la montre, la
+  seconde a sonné (vérifié le 01/12/2026). Les alarmes ponctuelles réglées par `SET_ALARM` sont
+  supprimées de Google Horloge une fois arrêtées ; l'intent `DISMISS_ALARM` n'agit pas sur une
+  alarme qui ne sonne pas encore (supprimer une alarme d'essai : par l'écran de l'appli).
 - L'écran d'alarme vit dans le **cadran** : si une tuile ou une appli est affichée,
   `ScreenWaker.showWatchFace` ramène le cadran par l'intent de la touche accueil (`MAIN`/`HOME`
   avec l'extra **`android.intent.extra.FROM_HOME_KEY`** : sans lui, la SysUI, dont les tuiles font
