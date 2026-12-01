@@ -36,6 +36,8 @@ import java.util.Map;
 public class ShortcutsTileService extends TileService {
 
     private static final String CLICK_PREFIX = "e:";
+    /** Entité rouge (action sensible) : toujours confirmée par un second appui */
+    private static final String CLICK_SENSITIVE_PREFIX = "r:";
     private static final int MAX_ENTITIES = 13;
     /** Cercles de 50 dp jusqu'à 8 boutons, 44 dp au-delà (rangée de 4 au milieu) */
     private static final int CIRCLE_DP = 50;
@@ -57,19 +59,29 @@ public class ShortcutsTileService extends TileService {
     @Override
     protected ListenableFuture<TileBuilders.Tile> onTileRequest(@NonNull RequestBuilders.TileRequest request) {
         String clicked = request.getCurrentState().getLastClickableId();
-        if (clicked.startsWith(CLICK_PREFIX)) {
-            String id = clicked.substring(CLICK_PREFIX.length());
-            // Bouton rouge : le premier appui demande confirmation, rien ne part
-            TileStore.Entity target = null;
-            for (TileStore.Entity e : TileStore.getEntities())
-                if (e.id.equals(id))
-                    target = e;
-            if (target != null && target.needsConfirm() && !TileStore.confirm(this, id))
-                return TileStore.logged("Raccourcis", Futures.immediateFuture(tile()));
-            // Nouvel état attendu du téléphone avant de redessiner
-            ListenableFuture<Void> wait = TileStore.press(this, id);
-            return TileStore.logged("Raccourcis",
-                    Futures.transform(wait, v -> tile(), MoreExecutors.directExecutor()));
+        boolean sensitive = clicked.startsWith(CLICK_SENSITIVE_PREFIX);
+        if (sensitive || clicked.startsWith(CLICK_PREFIX)) {
+            String id = clicked.substring(sensitive ? CLICK_SENSITIVE_PREFIX.length() : CLICK_PREFIX.length());
+            // Hors du fil principal : un processus neuf (réinstallation, redémarrage du matin)
+            // relit d'abord la DataLayer, sinon la tuile redessinée serait vide
+            return TileStore.logged("Raccourcis", Futures.<TileBuilders.Tile>submitAsync(() -> {
+                TileStore.ensureLoaded(this);
+                // Bouton rouge : le premier appui demande confirmation, rien ne part. « r: »
+                // le dit sans dépendre des entités en mémoire (vides dans un processus neuf) ;
+                // « e: » d'une entité rouge vient d'une mise en page en cache plus ancienne
+                // Entités illisibles (DataLayer muette) : on ne sait pas si le bouton est
+                // rouge, confirmation par prudence
+                boolean confirm = sensitive || TileStore.getEntities().isEmpty();
+                if (!confirm)
+                    for (TileStore.Entity e : TileStore.getEntities())
+                        if (e.id.equals(id) && e.needsConfirm())
+                            confirm = true;
+                if (confirm && !TileStore.confirm(this, id))
+                    return Futures.immediateFuture(tile());
+                // Nouvel état attendu du téléphone avant de redessiner
+                ListenableFuture<Void> wait = TileStore.press(this, id);
+                return Futures.transform(wait, v -> tile(), MoreExecutors.directExecutor());
+            }, TileStore.BACKGROUND));
         }
         // Premier affichage après un redémarrage : relire la DataLayer hors du fil principal
         return TileStore.logged("Raccourcis", Futures.submit(() -> {
@@ -209,7 +221,7 @@ public class ShortcutsTileService extends TileService {
                         .setCorner(new ModifiersBuilders.Corner.Builder().setRadius(dp(circleDp / 2f)).build())
                         .build())
                 .setClickable(new ModifiersBuilders.Clickable.Builder()
-                        .setId(CLICK_PREFIX + e.id)
+                        .setId((e.needsConfirm() ? CLICK_SENSITIVE_PREFIX : CLICK_PREFIX) + e.id)
                         .setOnClick(new ActionBuilders.LoadAction.Builder().build())
                         .build());
         // Bouton rouge touché une fois : contour blanc et « Sûr ? » jusqu'au second appui

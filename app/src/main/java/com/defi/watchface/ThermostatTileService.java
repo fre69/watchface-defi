@@ -43,8 +43,13 @@ public class ThermostatTileService extends TileService {
     protected ListenableFuture<TileBuilders.Tile> onTileRequest(@NonNull RequestBuilders.TileRequest request) {
         String clicked = request.getCurrentState().getLastClickableId();
         if (CLICK_MINUS.equals(clicked) || CLICK_PLUS.equals(clicked)) {
-            ListenableFuture<Void> wait = TileStore.pressClimate(this, CLICK_PLUS.equals(clicked) ? 1 : -1);
-            return Futures.transform(wait, v -> tile(), MoreExecutors.directExecutor());
+            int direction = CLICK_PLUS.equals(clicked) ? 1 : -1;
+            // Processus neuf : DataLayer relue d'abord (hors fil principal), sinon tuile vide
+            return Futures.<TileBuilders.Tile>submitAsync(() -> {
+                TileStore.ensureLoaded(this);
+                ListenableFuture<Void> wait = TileStore.pressClimate(this, direction);
+                return Futures.transform(wait, v -> tile(), MoreExecutors.directExecutor());
+            }, TileStore.BACKGROUND);
         }
         return Futures.submit(() -> {
             TileStore.ensureLoaded(this);

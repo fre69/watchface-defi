@@ -6,7 +6,9 @@ import android.os.Handler;
 import android.os.Looper;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Notifications en attente, la plus récente en tête. Elles sont signalées par
@@ -69,11 +71,18 @@ public final class NotificationHolder {
         final String[] actions;
         /** Chemin de la notification du téléphone, pour en déclencher un bouton */
         final String actionId;
+        /**
+         * Heure du message de chaque copie (dernier message d'une conversation,
+         * sinon « when » de la notification), 0 : inconnue. Même heure sous la même
+         * clé : republication ; autre heure : nouveau message au même texte
+         */
+        final Map<String, Long> posted = new HashMap<>();
 
         Entry(String key, String appName, String title, String text, Bitmap icon,
                 Bitmap picture, PendingIntent contentIntent, String replyId,
-                String[] actions, String actionId) {
+                String[] actions, String actionId, long posted) {
             keys.add(key);
+            this.posted.put(key, posted);
             this.replyId = replyId;
             this.actions = actions;
             this.actionId = actionId;
@@ -90,10 +99,16 @@ public final class NotificationHolder {
             return actions == null && appName.equals(app) && title.equals(t) && text.equals(txt);
         }
 
+        long postedOf(String key) {
+            Long p = posted.get(key);
+            return p != null ? p : 0L;
+        }
+
         /** Complète l'entrée avec ce que la copie apporte en plus */
-        void merge(String key, Bitmap icn, Bitmap pic, PendingIntent intent, String reply) {
+        void merge(String key, Bitmap icn, Bitmap pic, PendingIntent intent, String reply, long when) {
             if (!keys.contains(key))
                 keys.add(key);
+            posted.put(key, when);
             if (icon == null)
                 icon = icn;
             if (picture == null)
@@ -126,35 +141,63 @@ public final class NotificationHolder {
         onChange = listener;
     }
 
+    /** Retire l'écouteur seulement s'il est encore celui-là (un aperçu détruit ne rend pas le cadran sourd) */
+    public static synchronized void clearOnChangeListener(Runnable listener) {
+        if (onChange == listener)
+            onChange = null;
+    }
+
     /**
      * Nouvelle notification, en tête de file. Une notification mise à jour
      * (même clé : nouveau message d'une conversation) remplace l'ancienne ;
      * le même message venu de l'autre côté est fusionné. replyId : chemin de la
      * notification du téléphone si elle permet de répondre, sinon null.
-     */
-    /**
+     *
+     * posted : heure du message (dernier message d'une conversation, sinon « when »
+     * de la notification), 0 si inconnue. Même clé et même contenu : republication
+     * tant que le message attend ou s'affiche, fusionnée sur place. Message déjà lu :
+     * republication si l'heure est la même (sans limite d'âge), nouveau message si
+     * elle diffère ; heure inconnue, son double n'est absorbé que pendant TWIN_DELAY_MS.
+     *
      * @return true pour un message nouveau (à signaler par une vibration) ; false
      *         pour un doublon absorbé ou une notification republiée à l'identique
      */
     public static boolean set(String k, String app, String t, String txt, Bitmap icn, Bitmap pic,
-            PendingIntent intent, String replyId) {
+            PendingIntent intent, String replyId, long posted) {
         boolean isNew;
         synchronized (NotificationHolder.class) {
-            boolean unchanged = false;
-            for (Entry e : pending) {
-                if (e.keys.contains(k)) {
-                    unchanged = e.isTwin(app, t, txt);
-                    break;
+            Entry same = findKey(k);
+            boolean republished = false;
+            // Entrée de l'ancien message au même texte : pas le jumeau du nouveau
+            Entry previous = null;
+            if (same != null && same.isTwin(app, t, txt)) {
+                long before = same.postedOf(k);
+                // Pas encore lu : republication quelle que soit l'heure (une appli qui
+                // reconstruit sa notification sans setWhen envoie un « when » neuf)
+                if (pending.contains(same) || (same == shown && isActive()))
+                    republished = true;
+                else if (posted != 0 && before != 0) {
+                    if (posted == before)
+                        republished = true;
+                    else
+                        previous = same;
                 }
             }
-            removeKey(k);
-            Entry twin = findTwin(app, t, txt);
-            if (twin != null) {
-                twin.merge(k, icn, pic, intent, replyId);
+            if (republished) {
+                // Fusion sur place : la bulle garde son entrée (retirée puis recréée,
+                // elle restait affichée orpheline, comptée en double dans la file)
+                same.merge(k, icn, pic, intent, replyId, posted);
+                isNew = false;
             } else {
-                add(new Entry(k, app, t, txt, icn, pic, intent, replyId, null, null));
+                removeKey(k);
+                Entry twin = findTwin(app, t, txt, previous);
+                if (twin != null) {
+                    twin.merge(k, icn, pic, intent, replyId, posted);
+                } else {
+                    add(new Entry(k, app, t, txt, icn, pic, intent, replyId, null, null, posted));
+                }
+                isNew = twin == null;
             }
-            isNew = twin == null && !unchanged;
         }
         notifyChange();
         return isNew;
@@ -169,7 +212,7 @@ public final class NotificationHolder {
             String[] actions, String actionId) {
         synchronized (NotificationHolder.class) {
             removeKey(k);
-            add(new Entry(k, app, t, txt, icn, null, null, null, actions, actionId));
+            add(new Entry(k, app, t, txt, icn, null, null, null, actions, actionId, 0L));
             open();
         }
         notifyChange();
@@ -396,13 +439,26 @@ public final class NotificationHolder {
      * moins de 2 min (le doublon en retard rejoint alors l'entrée lue, sans
      * revenir dans la file)
      */
-    private static Entry findTwin(String app, String t, String txt) {
+    private static Entry findTwin(String app, String t, String txt, Entry exclude) {
         for (Entry e : pending)
-            if (e.isTwin(app, t, txt))
+            if (e != exclude && e.isTwin(app, t, txt))
                 return e;
         long now = System.currentTimeMillis();
         for (Entry e : recentlyRead)
-            if (now - e.readAt < TWIN_DELAY_MS && e.isTwin(app, t, txt))
+            if (e != exclude && now - e.readAt < TWIN_DELAY_MS && e.isTwin(app, t, txt))
+                return e;
+        return null;
+    }
+
+    /** Entrée qui porte cette clé : en attente, affichée, sinon la plus récente des lues */
+    private static Entry findKey(String k) {
+        for (Entry e : pending)
+            if (e.keys.contains(k))
+                return e;
+        if (shown != null && shown.keys.contains(k))
+            return shown;
+        for (Entry e : recentlyRead)
+            if (e.keys.contains(k))
                 return e;
         return null;
     }

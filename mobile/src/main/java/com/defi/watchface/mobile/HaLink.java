@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -142,6 +143,14 @@ public final class HaLink {
     private static final long RECONNECT_MAX_MS = 5 * 60_000L;
     /** Côté le plus long de la photo envoyée (vignette et vue agrandie) */
     private static final int CAR_MAX_PX = 320;
+    /** Photo refusée ou illisible : pas de nouvel essai pour la même image avant ce délai */
+    private static final long CAR_RETRY_MS = 5 * 60_000L;
+    /**
+     * entity_id valide pour Home Assistant (valid_entity_id) : un seul identifiant mal formé
+     * fait refuser tout subscribe_entities, donc plus aucun état reçu
+     */
+    private static final Pattern ENTITY_ID =
+            Pattern.compile("(?!.+__)(?!_)[a-z0-9_]+(?<!_)\\.(?!_)[a-z0-9_]+(?<!_)");
 
     private static HaLink instance;
 
@@ -156,6 +165,10 @@ public final class HaLink {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final OkHttpClient http = new OkHttpClient.Builder()
             .pingInterval(60, TimeUnit.SECONDS)
+            .build();
+    /** Photos : téléchargées sur le fil du lien, qui ne doit pas rester bloqué longtemps */
+    private final OkHttpClient photoHttp = http.newBuilder()
+            .callTimeout(8, TimeUnit.SECONDS)
             .build();
 
     private boolean started;
@@ -175,6 +188,9 @@ public final class HaLink {
     private String lastCarPicture;
     private Asset carAsset;
     private long carPassedAt;
+    /** Dernière image dont la photo n'a pu être obtenue, et quand : pas d'essai à chaque événement */
+    private String lastCarFailedState;
+    private long lastCarFailedAt;
     /** Identifiant du prochain message WebSocket (1 : abonnement) */
     private int nextId = 2;
     private int agendaRequestId = -1;
@@ -217,9 +233,14 @@ public final class HaLink {
     /** Commandes arrivées pendant une coupure, lancées à la reconnexion */
     private final List<Runnable> waitingCommands = new ArrayList<>();
     /** Questions à Assist en cours : la réponse arrive en événements du pipeline, pas en result */
-    private final Map<Integer, Callback> pendingPipelines = new HashMap<>();
+    private final Map<Integer, AssistCallback> pendingPipelines = new HashMap<>();
     private String conversationId;
     private long conversationAt;
+    /**
+     * Avancé par ↺ (newConversation) : une question posée avant n'écrit plus conversationId
+     * et ne répond plus, sinon la « nouvelle » conversation reprendrait l'ancienne
+     */
+    private int assistGeneration;
 
     private volatile String status = "Non configuré";
     private Runnable statusListener;
@@ -264,11 +285,14 @@ public final class HaLink {
             lastCarSent = null;
             lastCarPicture = null;
             carAsset = null;
+            lastCarFailedState = null;
+            lastCarFailedAt = 0;
             // Tuiles peut-être reconfigurées : tout renvoyer à la montre
             lastTilesSig = null;
             lastThermostatSig = null;
             java.util.Arrays.fill(lastTemplateSent, null);
             reconnectDelay = RECONNECT_MIN_MS;
+            tokenRefused = false;
             if (started)
                 connect();
         });
@@ -349,6 +373,13 @@ public final class HaLink {
             }
 
             @Override
+            public void onClosing(WebSocket ws, int code, String reason) {
+                // Fermeture par HA (redémarrage) : OkHttp n'appelle onClosed qu'une fois la
+                // réponse envoyée ; sans elle, rien avant le ping manqué (60 à 120 s)
+                ws.close(1000, null);
+            }
+
+            @Override
             public void onClosed(WebSocket ws, int code, String reason) {
                 handler.post(() -> onLost(gen, "fermée par le serveur"));
             }
@@ -375,6 +406,8 @@ public final class HaLink {
     private void onLost(int gen, String why) {
         if (gen != generation)
             return;
+        // Une seule fois par socket (onClosed puis onFailure…) : une seule reconnexion
+        generation++;
         socket = null;
         authenticated = false;
         java.util.Arrays.fill(templateSubIds, -1);
@@ -402,28 +435,40 @@ public final class HaLink {
                     reconnectDelay = RECONNECT_MIN_MS;
                     tileEntities = readTileEntities();
                     climateEntity = prefs().getString(PREF_TILE_CLIMATE, "").trim().toLowerCase(Locale.ROOT);
-                    JSONArray ids = new JSONArray(ENTITIES);
-                    for (String[] e : tileEntities)
-                        ids.put(e[0]);
-                    if (climateEntity.contains("."))
-                        ids.put(climateEntity);
                     todoEntity = prefs().getString(PREF_TILE_TODO, DEFAULT_TODO).trim().toLowerCase(Locale.ROOT);
+                    // Réglages saisis à la main : un identifiant mal formé ferait refuser tout
+                    // l'abonnement (météo, voiture, tuiles), il est écarté et signalé
+                    List<String> wanted = new ArrayList<>();
+                    for (String[] e : tileEntities)
+                        wanted.add(e[0]);
+                    if (climateEntity.contains("."))
+                        wanted.add(climateEntity);
                     // Le nom de la liste vient de son état (friendly_name)
                     if (todoEntity.contains("."))
-                        ids.put(todoEntity);
+                        wanted.add(todoEntity);
+                    JSONArray ids = new JSONArray(ENTITIES);
+                    List<String> rejected = new ArrayList<>();
+                    for (String id : wanted) {
+                        if (ENTITY_ID.matcher(id).matches())
+                            ids.put(id);
+                        else if (!rejected.contains(id))
+                            rejected.add(id);
+                    }
                     socket.send(new JSONObject()
                             .put("id", 1)
                             .put("type", "subscribe_entities")
                             .put("entity_ids", ids).toString());
                     subscribeTemplates();
                     subscribeTodo();
-                    setStatus("Connecté");
+                    setStatus(rejected.isEmpty() ? "Connecté"
+                            : "Connecté — entité invalide : " + String.join(", ", rejected));
                     fetchAgenda();
                     runWaitingCommands();
                     break;
                 }
                 case "auth_invalid":
                     // Inutile d'insister avec un jeton refusé : attendre une nouvelle configuration
+                    tokenRefused = true;
                     closeSocket();
                     setStatus("Jeton refusé par Home Assistant");
                     break;
@@ -473,6 +518,12 @@ public final class HaLink {
                         Log.w(TAG, "Liste refusée : " + err);
                         todoError = err != null ? err.optString("message", "Refusée") : "Refusée";
                         publishTodo();
+                    } else if (msg.optInt("id") == 1 && !msg.optBoolean("success", true)) {
+                        // subscribe_entities refusé en entier : plus aucun état ne viendra
+                        JSONObject err = msg.optJSONObject("error");
+                        Log.w(TAG, "Abonnement aux entités refusé : " + err);
+                        setStatus("Abonnement refusé : "
+                                + (err != null ? err.optString("message", "?") : "?"));
                     } else if (!msg.optBoolean("success", true)) {
                         Log.w(TAG, "Abonnement refusé : " + msg.optJSONObject("error"));
                     }
@@ -591,7 +642,7 @@ public final class HaLink {
     }
 
     private void publishWeather() {
-        if (!authenticated || weatherPending)
+        if (!authenticated)
             return;
         JSONObject w = attrs(E_WEATHER);
         // Station de la maison ; prévision Météo-France si elle ne répond pas
@@ -625,6 +676,10 @@ public final class HaLink {
         String alertSig = level + "|" + phenomenaTxt;
         long now = System.currentTimeMillis();
         boolean alertChanged = !alertSig.equals(lastAlertSig);
+        // Envoi déjà différé : il partira avec les valeurs du moment, sauf vigilance changée,
+        // envoyée tout de suite (la tâche en file ne renverra que si autre chose a bougé)
+        if (weatherPending && !alertChanged)
+            return;
         if (!alertChanged && sig.equals(lastWeatherSig)
                 && now - lastWeatherSentAt < WEATHER_HEARTBEAT_MS)
             return;
@@ -714,6 +769,8 @@ public final class HaLink {
         }
         List<DataMap> events = new ArrayList<>();
         List<String> seen = new ArrayList<>();
+        // Signature d'envoi : la fin compte aussi (rendez-vous prolongé ou raccourci)
+        List<String> sigs = new ArrayList<>();
         for (Iterator<String> it = response.keys(); it.hasNext();) {
             JSONObject cal = response.optJSONObject(it.next());
             JSONArray list = cal != null ? cal.optJSONArray("events") : null;
@@ -731,6 +788,7 @@ public final class HaLink {
                 if (title.isEmpty() || s < 0 || en < 0 || seen.contains(sig))
                     continue;
                 seen.add(sig);
+                sigs.add(title + "|" + s + "|" + en + "|" + (start.length() == 10));
                 DataMap m = new DataMap();
                 m.putString("title", title);
                 m.putLong("start", s);
@@ -741,7 +799,7 @@ public final class HaLink {
             }
         }
         events.sort((a, b) -> Long.compare(a.getLong("start"), b.getLong("start")));
-        String sig = lastAgendaDay + "|" + String.join(";", seen);
+        String sig = lastAgendaDay + "|" + String.join(";", sigs);
         if (sig.equals(lastAgendaSig))
             return;
         PutDataMapRequest req = PutDataMapRequest.create(AGENDA_PATH);
@@ -788,9 +846,17 @@ public final class HaLink {
             String picture = attrs(E_CAR).optString("entity_picture", "");
             if (picture.isEmpty())
                 return;
-            Bitmap bmp = download(baseUrl() + picture);
-            if (bmp == null)
+            // Échec récent pour cette image : chaque événement (station météo, jeton de
+            // l'image) relancerait le téléchargement et bloquerait le fil du lien
+            long now = System.currentTimeMillis();
+            if (s.equals(lastCarFailedState) && now - lastCarFailedAt < CAR_RETRY_MS)
                 return;
+            Bitmap bmp = download(baseUrl() + picture);
+            if (bmp == null) {
+                lastCarFailedState = s;
+                lastCarFailedAt = now;
+                return;
+            }
             carAsset = toJpeg(scale(bmp, CAR_MAX_PX));
             lastCarPicture = s;
             // lc : changement d'état = nouvelle photo. Pas lu, que le jeton de
@@ -993,6 +1059,7 @@ public final class HaLink {
      */
     public void refreshTiles() {
         handler.post(() -> {
+            reconnectNow();
             tilesLiveUntil = System.currentTimeMillis() + LIVE_AFTER_VIEW_MS;
             lastTilesSig = null;
             publishTiles();
@@ -1306,24 +1373,54 @@ public final class HaLink {
      * langue, ses commandes locales en priorité. conversation/process sans agent_id
      * prendrait l'agent intégré, qui ne suit pas le fil (« éteins-le »).
      */
-    public void assist(String text, Callback cb) {
-        handler.post(() -> whenConnected(() -> {
-            try {
-                JSONObject msg = new JSONObject()
-                        .put("type", "assist_pipeline/run")
-                        .put("start_stage", "intent")
-                        .put("end_stage", "intent")
-                        .put("input", new JSONObject().put("text", text));
-                if (conversationId != null
-                        && System.currentTimeMillis() - conversationAt < CONVERSATION_KEEP_MS)
-                    msg.put("conversation_id", conversationId);
-                int id = nextId++;
-                pendingPipelines.put(id, cb);
-                socket.send(msg.put("id", id).toString());
-            } catch (JSONException e) {
-                cb.done(false, "Question illisible", false);
-            }
-        }, cb));
+    public void assist(String text, Callback answer) {
+        handler.post(() -> {
+            // Génération relevée à la question : ↺ la rend périmée (cf. AssistCallback)
+            AssistCallback cb = new AssistCallback(assistGeneration, answer);
+            whenConnected(() -> {
+                try {
+                    JSONObject msg = new JSONObject()
+                            .put("type", "assist_pipeline/run")
+                            .put("start_stage", "intent")
+                            .put("end_stage", "intent")
+                            .put("input", new JSONObject().put("text", text));
+                    if (conversationId != null
+                            && System.currentTimeMillis() - conversationAt < CONVERSATION_KEEP_MS)
+                        msg.put("conversation_id", conversationId);
+                    int id = nextId++;
+                    pendingPipelines.put(id, cb);
+                    socket.send(msg.put("id", id).toString());
+                } catch (JSONException e) {
+                    cb.done(false, "Question illisible", false);
+                }
+            }, cb);
+        });
+    }
+
+    /**
+     * Rappel d'une question à Assist, muet si ↺ est passé depuis : la montre a déjà
+     * tourné la page, et la réponse ne doit pas rouvrir l'ancienne conversation
+     */
+    private final class AssistCallback implements Callback {
+        private final int gen;
+        private final Callback answer;
+
+        AssistCallback(int gen, Callback answer) {
+            this.gen = gen;
+            this.answer = answer;
+        }
+
+        boolean current() {
+            return gen == assistGeneration;
+        }
+
+        @Override
+        public void done(boolean ok, String text, boolean more) {
+            if (current())
+                answer.done(ok, text, more);
+            else
+                Log.d(TAG, "Réponse d'Assist d'avant ↺ ignorée");
+        }
     }
 
     /**
@@ -1334,7 +1431,7 @@ public final class HaLink {
         String type = ev.optString("type");
         JSONObject data = ev.optJSONObject("data");
         if ("intent-end".equals(type)) {
-            Callback cb = pendingPipelines.remove(id);
+            AssistCallback cb = pendingPipelines.remove(id);
             JSONObject out = data != null ? data.optJSONObject("intent_output") : null;
             deliverConversation(out, cb);
         } else if ("error".equals(type)) {
@@ -1350,7 +1447,12 @@ public final class HaLink {
     }
 
     /** Réponse d'un agent : { response: { speech: { plain: { speech } } }, conversation_id, continue_conversation } */
-    private void deliverConversation(JSONObject result, Callback cb) {
+    private void deliverConversation(JSONObject result, AssistCallback cb) {
+        // Question d'avant ↺ : ni conversationId réécrit, ni réponse
+        if (!cb.current()) {
+            Log.d(TAG, "Réponse d'Assist d'avant ↺ ignorée");
+            return;
+        }
         String speech = "";
         boolean more = false;
         if (result != null) {
@@ -1373,6 +1475,8 @@ public final class HaLink {
         handler.post(() -> {
             conversationId = null;
             conversationAt = 0;
+            // Pipelines encore en cours : leur réponse n'est plus attendue
+            assistGeneration++;
         });
     }
 
@@ -1383,11 +1487,26 @@ public final class HaLink {
             return;
         }
         start();
+        // En attente de reconnexion (jusqu'à 5 min de recul) : HA est peut-être déjà revenu,
+        // on essaie tout de suite. Une tentative en cours (socket non nul) est laissée finir
+        reconnectNow();
         waitingCommands.add(command);
         handler.postDelayed(() -> {
             if (waitingCommands.remove(command))
                 cb.done(false, "Home Assistant injoignable", false);
         }, COMMAND_WAIT_MS);
+    }
+
+    /** Jeton refusé : ni tuile ni commande ne relancent la connexion, jusqu'à une nouvelle configuration */
+    private volatile boolean tokenRefused;
+
+    /**
+     * Essai de connexion immédiat si aucun socket n'est ouvert ni en cours. Le recul n'est pas
+     * remis au minimum : pendant une vraie panne, chaque affichage de tuile le relancerait
+     */
+    private void reconnectNow() {
+        if (started && socket == null && !tokenRefused)
+            connect();
     }
 
     private void runWaitingCommands() {
@@ -1430,7 +1549,7 @@ public final class HaLink {
                 .url(url)
                 .header("Authorization", "Bearer " + token())
                 .build();
-        try (Response response = http.newCall(request).execute()) {
+        try (Response response = photoHttp.newCall(request).execute()) {
             ResponseBody body = response.body();
             if (!response.isSuccessful() || body == null) {
                 Log.w(TAG, "Photo refusée : HTTP " + response.code());

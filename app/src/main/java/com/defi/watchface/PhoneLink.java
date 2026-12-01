@@ -36,6 +36,12 @@ public final class PhoneLink {
         onChange = listener;
     }
 
+    /** Retire l'écouteur seulement s'il est encore celui-là (un aperçu détruit ne rend pas le cadran sourd) */
+    public static synchronized void clearOnChangeListener(Runnable listener) {
+        if (onChange == listener)
+            onChange = null;
+    }
+
     /** Lien coupé : téléphone hors de portée, ou silencieux depuis plus d'1 h */
     public static synchronized boolean isDown() {
         if (Boolean.FALSE.equals(reachable))

@@ -13,8 +13,9 @@ import java.nio.charset.StandardCharsets;
  * Commandes de la montre pour Home Assistant, exécutées par HaLink :
  * - /ha/action : « entity_id » (appui sur la tuile Raccourcis). Le nouvel état
  *   revient par /ha/tiles ; seul un échec est accusé (/ha/action/fail).
- * - /ha/assist : texte dicté, posé à Assist ; réponse en /ha/assist/reply
- *   (réussite « 1 »/« 0 », suite attendue « 1 »/« 0 », puis le texte à afficher).
+ * - /ha/assist : « n\ntexte » (n : numéro de la question, absent d'une ancienne
+ *   montre), posé à Assist ; réponse en /ha/assist/reply : « n\n » si n était donné,
+ *   puis réussite « 1 »/« 0 », suite attendue « 1 »/« 0 », puis le texte à afficher.
  * - /ha/assist/new : bouton ↺ d'Assist, la conversation repart de zéro.
  * - /ha/tiles/get : une tuile vient de s'afficher, renvoyer l'état frais.
  * - /ha/climate : « + » ou « - » sur la tuile Thermostat ; échec accusé en
@@ -65,9 +66,20 @@ public class HaCommandService extends WearableListenerService {
                     reply(app, node, TODO_PATH + "/fail", cmd);
             });
         } else if (ASSIST_PATH.equals(path)) {
+            // « n\ntexte » : n = numéro de la question, recopié en tête de la réponse pour que
+            // la montre écarte une réponse en retard (délai dépassé, ↺). Sans n : ancienne montre
+            String question = payload;
+            String number = null;
+            int nl = payload.indexOf('\n');
+            if (nl > 0 && payload.substring(0, nl).matches("\\d+")) {
+                number = payload.substring(0, nl);
+                question = payload.substring(nl + 1).trim();
+            }
+            final String prefix = number != null ? number + "\n" : "";
             // « 1 » ou « 0 » (réussite), « 1 » ou « 0 » (Home Assistant attend une suite), texte
-            link.assist(payload, (ok, text, more) -> reply(app, node, ASSIST_PATH + "/reply",
-                    (ok ? "1" : "0") + (more ? "1" : "0") + (text.isEmpty() && ok ? "C'est fait." : text)));
+            link.assist(question, (ok, text, more) -> reply(app, node, ASSIST_PATH + "/reply",
+                    prefix + (ok ? "1" : "0") + (more ? "1" : "0")
+                            + (text.isEmpty() && ok ? "C'est fait." : text)));
         }
     }
 

@@ -34,7 +34,12 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class PhoneNotificationListenerService extends NotificationListenerService {
 
@@ -45,6 +50,22 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
      * effacement, même groupés (« Tout effacer »), sans qu'ils s'écrasent
      */
     private static final String NOTIF_PREFIX = "/notification/";
+    /** Délai d'un appel à la DataLayer : le fil d'envoi est unique, il ne doit jamais rester bloqué */
+    private static final long DATA_TIMEOUT_S = 30;
+
+    /**
+     * Un seul fil pour envois, suppressions et purge : chacun est attendu avant le suivant,
+     * dans l'ordre des événements. Avec un fil par envoi, une mise à jour retardée (photo
+     * à compresser) pouvait passer après la suivante, ou recréer l'élément d'une notif
+     * déjà annulée : notification fantôme sur la montre
+     */
+    private static final ExecutorService SENDER = Executors.newSingleThreadExecutor();
+    /**
+     * Signature du dernier envoi par chemin d'élément (hors alarmes) : une appli qui republie
+     * à l'identique (enfants d'un groupe, retour du réseau) ne réveille pas la montre.
+     * Lu et écrit seulement sur SENDER
+     */
+    private static final Map<String, String> lastSent = new ConcurrentHashMap<>();
 
     /** Écoute branchée par le système : condition du battement de cœur vers la montre */
     private static volatile boolean connected = false;
@@ -168,8 +189,14 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
                 + " picture=" + (picture != null) + (alarm ? " alarm, category=" + notif.category
                 + " channel=" + notif.getChannelId() + " actions=" + actions : ""));
 
+        // Heure du message : distingue une republication (même heure) d'un nouveau message
+        // au même texte (« ok » deux fois) ; 0 si inconnue
+        long posted = lastMessageTime(extras);
+        if (posted <= 0)
+            posted = Math.max(0, notif.when);
+
         sendToWatch(sbn.getKey(), appName, title, text, iconBmp, picture,
-                replyAction(notif) != null, actions);
+                replyAction(notif) != null, actions, posted);
     }
 
     /**
@@ -219,7 +246,7 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
         // Lue ou effacée sur le téléphone : la montre la retire de sa file (sans
         // élément envoyé pour cette clé, la suppression ne fait rien)
         if (sbn.getPackageName().equals(getPackageName())) return;
-        deleteFromWatch(itemUri(sbn.getKey()));
+        deleteFromWatch(sbn.getKey());
     }
 
     /** Chemin DataLayer d'une notification : clé encodée, sans caractère réservé */
@@ -290,10 +317,22 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
 
     private void sendToWatch(String key, String appName, String title, String text,
                              Bitmap icon, Bitmap picture, boolean canReply,
-                             ArrayList<String> actions) {
-        new Thread(() -> {
+                             ArrayList<String> actions, long posted) {
+        SENDER.execute(() -> {
             try {
-                PutDataMapRequest mapRequest = PutDataMapRequest.create(itemPath(key));
+                String path = itemPath(key);
+                // Republication identique (même heure de message connue) : rien à envoyer.
+                // Heure inconnue : envoi comme avant, la montre départage. Alarmes à part
+                String sig = null;
+                if (actions == null && posted > 0) {
+                    sig = appName + "|" + title + "|" + text + "|" + canReply + "|"
+                            + (picture != null) + "|" + posted;
+                    if (sig.equals(lastSent.get(path))) {
+                        Log.d(TAG, "Same notification republished, not sent again");
+                        return;
+                    }
+                }
+                PutDataMapRequest mapRequest = PutDataMapRequest.create(path);
                 mapRequest.getDataMap().putString("appName", appName);
                 mapRequest.getDataMap().putString("title", title);
                 mapRequest.getDataMap().putString("text", text);
@@ -305,6 +344,8 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
                     mapRequest.getDataMap().putStringArrayList("actions", actions);
                 } else {
                     mapRequest.getDataMap().putLong("timestamp", System.currentTimeMillis());
+                    // Heure du message : la montre reconnaît une republication du même message
+                    mapRequest.getDataMap().putLong("posted", posted);
                 }
 
                 if (icon != null) {
@@ -321,19 +362,32 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
                 request.setUrgent();
 
                 DataClient dataClient = Wearable.getDataClient(this);
-                Tasks.await(dataClient.putDataItem(request));
+                Tasks.await(dataClient.putDataItem(request), DATA_TIMEOUT_S, TimeUnit.SECONDS);
+                if (sig != null)
+                    lastSent.put(path, sig);
+                else
+                    lastSent.remove(path);
                 Log.d(TAG, "DataItem sent to watch");
             } catch (Exception e) {
                 Log.e(TAG, "Failed to send to watch", e);
             }
-        }).start();
+        });
     }
 
     /** Montre hors de portée : elle reçoit la suppression à la reconnexion */
-    private void deleteFromWatch(Uri uri) {
-        Wearable.getDataClient(this).deleteDataItems(uri).addOnSuccessListener(n -> {
-            if (n > 0)
-                Log.d(TAG, "Notification removed, deleted for watch: " + uri.getPath());
+    private void deleteFromWatch(String key) {
+        SENDER.execute(() -> {
+            String path = itemPath(key);
+            // Notification revenue plus tard sous la même clé : nouvel envoi
+            lastSent.remove(path);
+            try {
+                int n = Tasks.await(Wearable.getDataClient(this).deleteDataItems(itemUri(key)),
+                        DATA_TIMEOUT_S, TimeUnit.SECONDS);
+                if (n > 0)
+                    Log.d(TAG, "Notification removed, deleted for watch: " + path);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to delete watch item", e);
+            }
         });
     }
 
@@ -342,32 +396,42 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
      * était débranchée (processus tué), et l'ancien élément unique /notification
      */
     private void purgeStaleItems() {
-        new Thread(() -> {
+        SENDER.execute(() -> {
             try {
+                // Éléments d'abord, notifications actives ensuite : une notif arrivée entre
+                // les deux lectures n'a pas encore d'élément, elle ne peut pas passer pour
+                // périmée (dans l'autre ordre, la montre perdait un message non lu)
+                DataClient dc = Wearable.getDataClient(this);
+                Uri prefix = new Uri.Builder().scheme(PutDataRequest.WEAR_URI_SCHEME)
+                        .path("/notification").build();
+                List<Uri> items = new ArrayList<>();
+                DataItemBuffer buffer = Tasks.await(dc.getDataItems(prefix, DataClient.FILTER_PREFIX),
+                        DATA_TIMEOUT_S, TimeUnit.SECONDS);
+                try {
+                    for (DataItem item : buffer)
+                        items.add(item.getUri());
+                } finally {
+                    buffer.release();
+                }
                 Set<String> active = new HashSet<>();
                 StatusBarNotification[] sbns = getActiveNotifications();
                 if (sbns != null)
                     for (StatusBarNotification sbn : sbns)
                         active.add(itemPath(sbn.getKey()));
-                DataClient dc = Wearable.getDataClient(this);
-                Uri prefix = new Uri.Builder().scheme(PutDataRequest.WEAR_URI_SCHEME)
-                        .path("/notification").build();
-                List<Uri> stale = new ArrayList<>();
-                DataItemBuffer items = Tasks.await(dc.getDataItems(prefix, DataClient.FILTER_PREFIX));
-                try {
-                    for (DataItem item : items)
-                        if (!active.contains(item.getUri().getPath()))
-                            stale.add(item.getUri());
-                } finally {
-                    items.release();
+                // Signatures des notifs disparues : une notif revenue sous la même clé repart
+                lastSent.keySet().retainAll(active);
+                int stale = 0;
+                for (Uri uri : items) {
+                    if (active.contains(uri.getPath()))
+                        continue;
+                    Tasks.await(dc.deleteDataItems(uri), DATA_TIMEOUT_S, TimeUnit.SECONDS);
+                    stale++;
                 }
-                for (Uri uri : stale)
-                    Tasks.await(dc.deleteDataItems(uri));
-                Log.d(TAG, "Stale watch items deleted: " + stale.size());
+                Log.d(TAG, "Stale watch items deleted: " + stale);
             } catch (Exception e) {
                 Log.w(TAG, "Failed to purge watch items", e);
             }
-        }).start();
+        });
     }
 
     private Asset bitmapToAsset(Bitmap bitmap, boolean png) {
@@ -420,6 +484,15 @@ public class PhoneNotificationListenerService extends NotificationListenerServic
         if (sender != null && extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION))
             return sender + " : " + text.toString().trim();
         return text.toString().trim();
+    }
+
+    /** Conversation (MessagingStyle) : heure du dernier message (« time »), 0 sinon */
+    static long lastMessageTime(Bundle extras) {
+        Parcelable[] messages = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        if (messages == null || messages.length == 0
+                || !(messages[messages.length - 1] instanceof Bundle))
+            return 0;
+        return ((Bundle) messages[messages.length - 1]).getLong("time", 0);
     }
 
     /**

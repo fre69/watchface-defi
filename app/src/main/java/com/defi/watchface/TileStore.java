@@ -64,6 +64,8 @@ public final class TileStore {
      * arrivée bloque le fil des tuiles, et plus aucune tuile ne répond
      */
     private static final long AWAIT_S = 5;
+    /** Icône illisible : pas de nouvelle lecture avant ce délai (chaque /ha/tiles la redemanderait) */
+    private static final long ICON_RETRY_MS = 2 * 60_000L;
     /** Passages répétés d'une tuile à l'autre : une seule demande par période */
     private static final long REFRESH_MIN_INTERVAL_MS = 5_000L;
 
@@ -201,7 +203,10 @@ public final class TileStore {
     private static final Map<String, Long> pressed = new HashMap<>();
     /** Échecs signalés par le téléphone : entity_id → heure */
     private static final Map<String, Long> failed = new HashMap<>();
-    private static final List<SettableFuture<Void>> waiters = new ArrayList<>();
+    /** Icônes illisibles : clé → heure de l'échec */
+    private static final Map<String, Long> iconFailedAt = new HashMap<>();
+    /** Attentes d'appui par tuile : seul un élément de cette tuile les libère */
+    private static final Map<Class<? extends TileService>, List<SettableFuture<Void>>> waiters = new HashMap<>();
     private static final Handler main = new Handler(Looper.getMainLooper());
     /** Fil des lectures de la DataLayer pour les tuiles (jamais le fil principal) */
     static final Executor BACKGROUND = Executors.newSingleThreadExecutor();
@@ -330,6 +335,9 @@ public final class TileStore {
             List<Entity> list = new ArrayList<>();
             Map<String, Icon> newIcons = new HashMap<>();
             Map<String, Icon> known = getIcons();
+            // Une seule échéance pour toutes les icônes : 5 s par icône, en série, tenaient le
+            // fil (celui des notifications quand l'élément arrive par onDataChanged) jusqu'à 65 s
+            long deadline = System.currentTimeMillis() + TimeUnit.SECONDS.toMillis(AWAIT_S);
             ArrayList<DataMap> maps = m.getDataMapArrayList("entities");
             if (maps != null) {
                 for (DataMap e : maps) {
@@ -340,7 +348,7 @@ public final class TileStore {
                     // Icône déjà connue : réutilisée ; sinon lue dans l'élément (bloquant, hors fil principal)
                     Icon icon = known.get(ent.iconKey);
                     if (icon == null)
-                        icon = loadIcon(ctx, e.getAsset("icon"));
+                        icon = loadIcon(ctx, ent.iconKey, e.getAsset("icon"), deadline);
                     if (icon != null)
                         newIcons.put(ent.iconKey, icon);
                 }
@@ -372,8 +380,28 @@ public final class TileStore {
         if (TODO_PATH.equals(path)) {
             Todo t = new Todo(DataMapItem.fromDataItem(item).getDataMap());
             synchronized (TileStore.class) {
-                // Le téléphone n'envoie la liste que si elle a changé : les commandes ont abouti
-                pressed.keySet().removeIf(k -> k.startsWith("todo:"));
+                // Seule une tâche qui a changé confirme sa commande : le téléphone renvoie aussi
+                // la liste inchangée quand une tuile s'affiche (/ha/tiles/get), ce qui libérait
+                // un cochage pas encore pris en compte
+                if (todo == null) {
+                    pressed.keySet().removeIf(k -> k.startsWith("todo:"));
+                } else {
+                    Map<String, TodoItem> before = new HashMap<>();
+                    for (TodoItem it : todo.items)
+                        before.put(todoKey(it.uid), it);
+                    Map<String, TodoItem> after = new HashMap<>();
+                    for (TodoItem it : t.items)
+                        after.put(todoKey(it.uid), it);
+                    // Tâche disparue (supprimée, ou faite au-delà des 20 gardées), cochée ou
+                    // décochée, renommée : la commande a abouti
+                    pressed.keySet().removeIf(k -> {
+                        if (!k.startsWith("todo:"))
+                            return false;
+                        TodoItem now = after.get(k), old = before.get(k);
+                        return now == null || old == null || now.done != old.done
+                                || !now.summary.equals(old.summary);
+                    });
+                }
                 todo = t;
             }
             notifyTodo();
@@ -399,17 +427,38 @@ public final class TileStore {
         return false;
     }
 
-    private static Icon loadIcon(Context ctx, Asset asset) {
+    /**
+     * Lit l'icône d'une entité avant l'échéance commune ; une icône en échec n'est pas relue
+     * avant ICON_RETRY_MS. Bloquant : jamais sur le fil principal.
+     */
+    private static Icon loadIcon(Context ctx, String key, Asset asset, long deadline) {
         if (asset == null)
             return null;
-        try (InputStream is = Tasks.await(Wearable.getDataClient(ctx.getApplicationContext())
-                .getFdForAsset(asset), AWAIT_S, TimeUnit.SECONDS).getInputStream()) {
-            Bitmap bmp = BitmapFactory.decodeStream(is);
-            return bmp != null ? new Icon(bmp.copy(Bitmap.Config.ARGB_8888, false)) : null;
-        } catch (Exception e) {
-            Log.w(TAG, "Icône illisible", e);
-            return null;
+        long now = System.currentTimeMillis();
+        synchronized (TileStore.class) {
+            Long t = iconFailedAt.get(key);
+            if (t != null && now - t < ICON_RETRY_MS)
+                return null;
         }
+        long left = deadline - now;
+        if (left <= 0)
+            return null;
+        Icon icon = null;
+        try (InputStream is = Tasks.await(Wearable.getDataClient(ctx.getApplicationContext())
+                .getFdForAsset(asset), left, TimeUnit.MILLISECONDS).getInputStream()) {
+            Bitmap bmp = BitmapFactory.decodeStream(is);
+            if (bmp != null)
+                icon = new Icon(bmp.copy(Bitmap.Config.ARGB_8888, false));
+        } catch (Exception e) {
+            Log.w(TAG, "Icône illisible : " + key, e);
+        }
+        synchronized (TileStore.class) {
+            if (icon != null)
+                iconFailedAt.remove(key);
+            else
+                iconFailedAt.put(key, System.currentTimeMillis());
+        }
+        return icon;
     }
 
     /** Le téléphone n'a pas pu exécuter l'appui (Home Assistant injoignable, refus) */
@@ -419,6 +468,7 @@ public final class TileStore {
             failed.put(id, System.currentTimeMillis());
         }
         changed(ctx, ShortcutsTileService.class);
+        scheduleExpiry(ctx, ShortcutsTileService.class, PENDING_MS);
     }
 
     private static Entity find(List<Entity> list, String id) {
@@ -433,13 +483,12 @@ public final class TileStore {
      * attente qui se termine au nouvel état, ou au bout de 2,5 s
      */
     static ListenableFuture<Void> press(Context ctx, String id) {
-        SettableFuture<Void> f = SettableFuture.create();
         synchronized (TileStore.class) {
             pressed.put(id, System.currentTimeMillis());
             failed.remove(id);
-            waiters.add(f);
         }
-        main.postDelayed(() -> f.set(null), PRESS_WAIT_MS);
+        ListenableFuture<Void> f = awaitState(ShortcutsTileService.class);
+        scheduleExpiry(ctx, ShortcutsTileService.class, PENDING_MS);
         Context app = ctx.getApplicationContext();
         sendToPhone(app, ACTION_PATH, id.getBytes(StandardCharsets.UTF_8), () -> actionFailed(app, id));
         return f;
@@ -462,13 +511,12 @@ public final class TileStore {
 
     /** + (1) ou − (-1) sur la tuile Thermostat ; attente de la nouvelle consigne */
     static ListenableFuture<Void> pressClimate(Context ctx, int direction) {
-        SettableFuture<Void> f = SettableFuture.create();
         synchronized (TileStore.class) {
             climatePressedAt = System.currentTimeMillis();
             climateFailedAt = 0;
-            waiters.add(f);
         }
-        main.postDelayed(() -> f.set(null), PRESS_WAIT_MS);
+        ListenableFuture<Void> f = awaitState(ThermostatTileService.class);
+        scheduleExpiry(ctx, ThermostatTileService.class, PENDING_MS);
         Context app = ctx.getApplicationContext();
         sendToPhone(app, CLIMATE_PATH, (direction < 0 ? "-" : "+").getBytes(StandardCharsets.UTF_8),
                 () -> climateFailed(app));
@@ -481,7 +529,6 @@ public final class TileStore {
      * qui n'attend rien : la tuile se redessine à l'arrivée de la liste)
      */
     static ListenableFuture<Void> todoCommand(Context ctx, String verb, String uid, String text) {
-        SettableFuture<Void> f = SettableFuture.create();
         StringBuilder cmd = new StringBuilder(verb).append('\n');
         cmd.append("add".equals(verb) ? text : uid);
         if ("rename".equals(verb))
@@ -491,9 +538,10 @@ public final class TileStore {
                 pressed.put(todoKey(uid), System.currentTimeMillis());
                 failed.remove(todoKey(uid));
             }
-            waiters.add(f);
         }
-        main.postDelayed(() -> f.set(null), PRESS_WAIT_MS);
+        ListenableFuture<Void> f = awaitState(TodoTileService.class);
+        if (uid != null)
+            scheduleExpiry(ctx, TodoTileService.class, PENDING_MS);
         Context app = ctx.getApplicationContext();
         String payload = cmd.toString();
         sendToPhone(app, TODO_PATH, payload.getBytes(StandardCharsets.UTF_8), () -> todoFailed(app, payload));
@@ -518,6 +566,9 @@ public final class TileStore {
         }
         notifyTodo();
         changed(ctx, TodoTileService.class);
+        // Contour rouge (5 s) ou message d'erreur (30 s) : effacés à l'échéance
+        boolean box = "check".equals(verb) || "uncheck".equals(verb);
+        scheduleExpiry(ctx, TodoTileService.class, box ? PENDING_MS : TODO_ERROR_MS);
     }
 
     private static void notifyTodo() {
@@ -532,6 +583,55 @@ public final class TileStore {
             climateFailedAt = System.currentTimeMillis();
         }
         changed(ctx, ThermostatTileService.class);
+        scheduleExpiry(ctx, ThermostatTileService.class, PENDING_MS);
+    }
+
+    /**
+     * Attente du nouvel état d'une tuile après un appui : libérée par un élément de cette
+     * tuile (changed), ou au bout de PRESS_WAIT_MS
+     */
+    private static ListenableFuture<Void> awaitState(Class<? extends TileService> tile) {
+        SettableFuture<Void> f = SettableFuture.create();
+        synchronized (TileStore.class) {
+            waiters.computeIfAbsent(tile, k -> new ArrayList<>()).add(f);
+        }
+        main.postDelayed(() -> {
+            synchronized (TileStore.class) {
+                List<SettableFuture<Void>> list = waiters.get(tile);
+                if (list != null)
+                    list.remove(f);
+            }
+            f.set(null);
+        }, PRESS_WAIT_MS);
+        return f;
+    }
+
+    /**
+     * Redessine la tuile quand un contour bleu (en attente) ou rouge (refusé) arrive à
+     * échéance : sans élément reçu, rien d'autre ne l'efface tant qu'on regarde la tuile
+     */
+    private static void scheduleExpiry(Context ctx, Class<? extends TileService> tile, long delayMs) {
+        Context app = ctx.getApplicationContext();
+        main.postDelayed(() -> {
+            TileService.getUpdater(app).requestUpdate(tile);
+            if (tile == TodoTileService.class)
+                notifyTodo();
+        }, delayMs + 100);
+    }
+
+    /**
+     * Lien avec le téléphone perdu ou retrouvé (DataLayerListenerService) : redessine toutes
+     * les tuiles et la liste ouverte, pour afficher ou retirer le 📵. Sans cela, une tuile
+     * qu'on ne fait que regarder garde son rendu en cache, sans témoin.
+     */
+    public static void linkChanged(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        TileService.getUpdater(app).requestUpdate(ShortcutsTileService.class);
+        for (int slot = 1; slot <= TEMPLATE_SLOTS; slot++)
+            TileService.getUpdater(app).requestUpdate(TemplateTileService.slotClass(slot));
+        TileService.getUpdater(app).requestUpdate(ThermostatTileService.class);
+        TileService.getUpdater(app).requestUpdate(TodoTileService.class);
+        notifyTodo();
     }
 
     /** Message au téléphone ; onFail (peut être null) si aucun téléphone ne le reçoit */
@@ -575,15 +675,15 @@ public final class TileStore {
         return f;
     }
 
-    /** Redessine la tuile et libère les attentes d'appui */
+    /** Redessine la tuile et libère ses attentes d'appui (pas celles des autres tuiles) */
     private static void changed(Context ctx, Class<? extends TileService> tile) {
         List<SettableFuture<Void>> list;
         synchronized (TileStore.class) {
-            list = new ArrayList<>(waiters);
-            waiters.clear();
+            list = waiters.remove(tile);
         }
-        for (SettableFuture<Void> f : list)
-            f.set(null);
+        if (list != null)
+            for (SettableFuture<Void> f : list)
+                f.set(null);
         TileService.getUpdater(ctx.getApplicationContext()).requestUpdate(tile);
     }
 }

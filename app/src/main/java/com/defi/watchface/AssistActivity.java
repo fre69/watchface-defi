@@ -73,6 +73,13 @@ public class AssistActivity extends Activity {
     private static long lastExchangeAt;
     /** Écran ouvert qui attend une réponse (une seule à la fois) */
     private static AssistActivity current;
+    /**
+     * Numéro de la question en attente, envoyé avec elle (« n\ntexte ») et renvoyé avec la
+     * réponse : une réponse arrivée après le délai ou après ↺ ne s'inscrit pas sous la
+     * question suivante. Incrémenté à chaque question, au délai dépassé et à ↺ ; lu et
+     * écrit sur le fil principal seulement
+     */
+    private static int questionSeq;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ScrollView scroll;
@@ -85,7 +92,10 @@ public class AssistActivity extends Activity {
     private boolean waiting;
     private float density;
 
-    private final Runnable timeout = () -> showAnswer(false, false, "Pas de réponse du téléphone");
+    private final Runnable timeout = () -> {
+        questionSeq++; // la réponse tardive sera ignorée
+        showAnswer(false, false, "Pas de réponse du téléphone");
+    };
     private final Runnable idleClose = this::finish;
     private final Runnable relisten = this::listen;
 
@@ -358,6 +368,7 @@ public class AssistActivity extends Activity {
         }
         waiting = false;
         pendingAnswer = null;
+        questionSeq++; // la réponse de l'ancienne conversation sera ignorée
         handler.removeCallbacks(timeout);
         handler.removeCallbacks(relisten);
         synchronized (transcript) {
@@ -378,9 +389,12 @@ public class AssistActivity extends Activity {
         pendingAnswer.setTag(text);
         scrollToEnd();
         waiting = true;
+        int n = ++questionSeq;
         handler.postDelayed(timeout, REPLY_TIMEOUT_MS);
-        sendToPhone(ASSIST_PATH, text.getBytes(StandardCharsets.UTF_8),
-                why -> handler.post(() -> showAnswer(false, false, why)));
+        sendToPhone(ASSIST_PATH, (n + "\n" + text).getBytes(StandardCharsets.UTF_8), why -> handler.post(() -> {
+            if (n == questionSeq)
+                showAnswer(false, false, why);
+        }));
     }
 
     private interface Failure {
@@ -428,16 +442,38 @@ public class AssistActivity extends Activity {
     }
 
     /**
-     * Réponse du téléphone : réussite « 1 »/« 0 », suite attendue « 1 »/« 0 »,
-     * puis le texte (DataLayerListenerService)
+     * Réponse du téléphone (DataLayerListenerService) : « n\n » (numéro de la question,
+     * absent avec une ancienne appli du téléphone), réussite « 1 »/« 0 », suite attendue
+     * « 1 »/« 0 », puis le texte
      */
     static void onReply(byte[] data) {
-        String payload = new String(data, StandardCharsets.UTF_8);
+        String raw = new String(data, StandardCharsets.UTF_8);
+        int i = 0;
+        while (i < raw.length() && raw.charAt(i) >= '0' && raw.charAt(i) <= '9')
+            i++;
+        long n = -1;
+        String payload = raw;
+        if (i > 0 && i < raw.length() && raw.charAt(i) == '\n') {
+            try {
+                n = Long.parseLong(raw.substring(0, i));
+            } catch (NumberFormatException e) {
+                return; // numéro illisible : ne peut correspondre à aucune question
+            }
+            payload = raw.substring(i + 1);
+        }
         boolean ok = payload.startsWith("1");
         boolean more = payload.length() > 1 && payload.charAt(1) == '1';
         String text = payload.length() > 2 ? payload.substring(2) : "";
+        long question = n;
         AssistActivity a = current;
         if (a != null)
-            a.handler.post(() -> a.showAnswer(ok, more, text));
+            a.handler.post(() -> {
+                // Réponse à une question abandonnée (délai dépassé, ↺) : ignorée
+                if (question >= 0 && question != questionSeq) {
+                    Log.d(TAG, "Réponse ignorée : question " + question + ", attendue " + questionSeq);
+                    return;
+                }
+                a.showAnswer(ok, more, text);
+            });
     }
 }

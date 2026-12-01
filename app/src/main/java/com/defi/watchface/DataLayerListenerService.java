@@ -18,12 +18,21 @@ import com.google.android.gms.wearable.WearableListenerService;
 
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.TimeUnit;
 
 public class DataLayerListenerService extends WearableListenerService {
 
     private static final String TAG = "DefiDataLayer";
     /** Une notification du téléphone par élément : /notification/<clé encodée> */
     private static final String NOTIF_PREFIX = "/notification/";
+    /**
+     * Lecture d'une pièce jointe : tous les événements DataLayer passent par un
+     * seul fil, une pièce pas encore arrivée (chemin cloud) bloquerait sans délai
+     * les suppressions, les accusés et l'alarme suivante
+     */
+    private static final long ASSET_TIMEOUT_S = 5;
+    /** Icône d'une alarme qui sonne : l'écran d'alarme ne l'attend pas plus */
+    private static final long ALARM_ICON_TIMEOUT_S = 2;
 
     /** Accusés du téléphone : réponse rapide, bouton d'alarme, appui sur la tuile Raccourcis, réponse d'Assist */
     @Override
@@ -43,11 +52,16 @@ public class DataLayerListenerService extends WearableListenerService {
             AssistActivity.onReply(event.getData());
     }
 
-    /** Téléphone joignable ou non : témoin de lien coupé sur le cadran */
+    /** Téléphone joignable ou non : témoin de lien coupé sur le cadran et les tuiles */
     @Override
     public void onCapabilityChanged(CapabilityInfo info) {
-        if (PhoneLink.CAPABILITY.equals(info.getName()))
-            PhoneLink.setReachable(!info.getNodes().isEmpty());
+        if (!PhoneLink.CAPABILITY.equals(info.getName()))
+            return;
+        boolean wasDown = PhoneLink.isDown();
+        PhoneLink.setReachable(!info.getNodes().isEmpty());
+        // Les tuiles ne lisent le lien qu'en se redessinant : sans cela, le 📵 n'apparaît jamais
+        if (PhoneLink.isDown() != wasDown)
+            TileStore.linkChanged(this);
     }
 
     @Override
@@ -75,7 +89,12 @@ public class DataLayerListenerService extends WearableListenerService {
             // Météo et voiture de Home Assistant : affichées sans allumer l'écran
             if (HomeData.apply(this, event.getDataItem())) continue;
             // Battement de cœur du téléphone : témoin de lien coupé
-            if (PhoneLink.apply(event.getDataItem())) continue;
+            boolean wasDown = PhoneLink.isDown();
+            if (PhoneLink.apply(event.getDataItem())) {
+                if (PhoneLink.isDown() != wasDown)
+                    TileStore.linkChanged(this);
+                continue;
+            }
             if (!notif) continue;
 
             DataMap map = DataMapItem.fromDataItem(event.getDataItem()).getDataMap();
@@ -86,12 +105,13 @@ public class DataLayerListenerService extends WearableListenerService {
 
             Log.d(TAG, "Received from phone: " + appName + " / " + title + " / " + text);
 
-            Bitmap icon = loadAssetBitmap(map.getAsset("icon"));
-
             // Alarme qui sonne : bulle ouverte d'office avec ses boutons, vibration,
             // écran allumé même en Ne pas déranger (une alarme le traverse)
             java.util.ArrayList<String> actions = map.getStringArrayList("actions");
-            if (map.getBoolean("alarm", false) && actions != null && !actions.isEmpty()) {
+            boolean alarm = map.getBoolean("alarm", false) && actions != null && !actions.isEmpty();
+            Bitmap icon = loadAssetBitmap(map.getAsset("icon"),
+                    alarm ? ALARM_ICON_TIMEOUT_S : ASSET_TIMEOUT_S);
+            if (alarm) {
                 NotificationHolder.setAlarm(key, appName, title, text, icon,
                         actions.toArray(new String[0]), path.substring(NOTIF_PREFIX.length()));
                 ScreenWaker.wake(this, true);
@@ -100,31 +120,41 @@ public class DataLayerListenerService extends WearableListenerService {
                 continue;
             }
 
-            Bitmap picture = loadAssetBitmap(map.getAsset("picture"));
+            Bitmap picture = loadAssetBitmap(map.getAsset("picture"), ASSET_TIMEOUT_S);
 
             // Réponse possible : la bulle propose Oui / Non / OK / ✎ (envoyés par le téléphone)
             String replyId = map.getBoolean("canReply", false)
                     ? path.substring(NOTIF_PREFIX.length()) : null;
-            boolean isNew = NotificationHolder.set(key, appName, title, text, icon, picture, null, replyId);
+            // Heure du message (0 : téléphone ancien) : distingue une republication d'un
+            // nouveau message au même texte
+            long posted = map.getLong("posted", 0);
+            boolean isNew = NotificationHolder.set(key, appName, title, text, icon, picture, null,
+                    replyId, posted);
             // Les notifications OHealth (popup et vibration) sont coupées : la montre
             // signale seule les nouvelles, pas les doublons ni les republications
-            // identiques. Bulle 15 s, écran tenu autant, vibration
+            // identiques, qui n'allument pas l'écran (rien de nouveau à voir ; le
+            // cadran affiché se redessine de lui-même). Bulle 15 s, écran tenu autant, vibration
             if (isNew) {
                 NotificationHolder.peek();
                 ScreenWaker.wake(this, false, NotificationHolder.PEEK_DURATION_MS);
                 ScreenWaker.buzz(this);
-            } else {
-                ScreenWaker.wake(this);
             }
         }
     }
 
-    private Bitmap loadAssetBitmap(Asset asset) {
+    /** Image d'une pièce jointe, null si absente, illisible ou pas arrivée à temps */
+    private Bitmap loadAssetBitmap(Asset asset, long timeoutS) {
         if (asset == null) return null;
         try {
             DataClient client = Wearable.getDataClient(this);
-            InputStream is = Tasks.await(client.getFdForAsset(asset)).getInputStream();
-            return BitmapFactory.decodeStream(is);
+            DataClient.GetFdForAssetResponse r =
+                    Tasks.await(client.getFdForAsset(asset), timeoutS, TimeUnit.SECONDS);
+            // Flux et descripteur fermés aussitôt, pas au passage du ramasse-miettes
+            try (InputStream is = r.getInputStream()) {
+                return BitmapFactory.decodeStream(is);
+            } finally {
+                r.release();
+            }
         } catch (Exception e) {
             Log.w(TAG, "Failed to load asset bitmap", e);
             return null;

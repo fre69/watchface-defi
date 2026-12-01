@@ -94,8 +94,11 @@ public class DefiNotificationListenerService extends NotificationListenerService
         PendingIntent contentIntent = notif.contentIntent;
 
         Log.d(TAG, "Notification: " + appName + " / " + title + " / " + text);
-        NotificationHolder.set("local:" + sbn.getKey(), appName, title, text, iconBmp, picture, contentIntent, null);
-        ScreenWaker.wake(this);
+        // Écran allumé seulement pour un message nouveau : une mise à jour identique, ou la
+        // copie locale d'un message déjà signalé par le téléphone, n'apporte rien à voir
+        if (NotificationHolder.set("local:" + sbn.getKey(), appName, title, text, iconBmp, picture,
+                contentIntent, null, postedAt(notif)))
+            ScreenWaker.wake(this);
     }
 
     @Override
@@ -125,6 +128,21 @@ public class DefiNotificationListenerService extends NotificationListenerService
         if (sender != null && extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION))
             return sender + " : " + text.toString().trim();
         return text.toString().trim();
+    }
+
+    /**
+     * Heure du message : celle du dernier message d'une conversation, sinon le
+     * « when » de la notification ; 0 si inconnue. Même heure sous la même clé :
+     * republication, pas un nouveau message
+     */
+    static long postedAt(Notification notif) {
+        Parcelable[] messages = notif.extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+        if (messages != null && messages.length > 0 && messages[messages.length - 1] instanceof Bundle) {
+            long time = ((Bundle) messages[messages.length - 1]).getLong("time", 0);
+            if (time != 0)
+                return time;
+        }
+        return notif.when;
     }
 
     /**

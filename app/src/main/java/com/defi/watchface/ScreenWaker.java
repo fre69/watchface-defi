@@ -35,10 +35,20 @@ final class ScreenWaker {
     }
 
     /** holdMs : écran tenu allumé ce temps (bulle automatique d'un message), puis délai normal */
+    @SuppressWarnings("deprecation") // SCREEN_BRIGHT_WAKE_LOCK
     static void wake(Context ctx, boolean alarm, long holdMs) {
         PowerManager pm = ctx.getSystemService(PowerManager.class);
-        if (pm == null || pm.isInteractive())
+        if (pm == null)
             return;
+        if (pm.isInteractive()) {
+            // Écran déjà allumé : la bulle automatique doit rester lisible tout son temps,
+            // pas s'éteindre au terme du délai normal. Ni allumage ni test de Ne pas
+            // déranger (l'écran l'est déjà) ; un réveil court n'a rien à tenir
+            if (holdMs > HOLD_MS)
+                pm.newWakeLock(PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE,
+                        "defi:notification").acquire(holdMs);
+            return;
+        }
 
         // Ne pas déranger / mode coucher : la bulle attend, l'écran reste éteint
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);

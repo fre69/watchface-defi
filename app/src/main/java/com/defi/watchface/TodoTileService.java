@@ -56,20 +56,22 @@ public class TodoTileService extends TileService {
     @Override
     protected ListenableFuture<TileBuilders.Tile> onTileRequest(@NonNull RequestBuilders.TileRequest request) {
         String clicked = request.getCurrentState().getLastClickableId();
-        if (SHOW_DONE.equals(clicked)) {
-            TileStore.todoShowDone = !TileStore.todoShowDone;
-            return TileStore.logged("Liste", Futures.immediateFuture(tile()));
-        }
-        boolean check = clicked.startsWith(CHECK_PREFIX);
-        if (check || clicked.startsWith(UNCHECK_PREFIX)) {
-            // Nouvelle liste attendue du téléphone avant de redessiner
-            ListenableFuture<Void> wait = TileStore.todoCommand(this, check ? "check" : "uncheck",
-                    clicked.substring(2), null);
-            return TileStore.logged("Liste", Futures.transform(wait, v -> tile(), MoreExecutors.directExecutor()));
-        }
-        return TileStore.logged("Liste", Futures.submit(() -> {
+        // Tout hors du fil principal : un processus neuf relit d'abord la DataLayer, sinon la
+        // tuile redessinée après un appui serait vide
+        return TileStore.logged("Liste", Futures.<TileBuilders.Tile>submitAsync(() -> {
             TileStore.ensureLoaded(this);
-            return tile();
+            if (SHOW_DONE.equals(clicked)) {
+                TileStore.todoShowDone = !TileStore.todoShowDone;
+                return Futures.immediateFuture(tile());
+            }
+            boolean check = clicked.startsWith(CHECK_PREFIX);
+            if (check || clicked.startsWith(UNCHECK_PREFIX)) {
+                // Nouvelle liste attendue du téléphone avant de redessiner
+                ListenableFuture<Void> wait = TileStore.todoCommand(this, check ? "check" : "uncheck",
+                        clicked.substring(2), null);
+                return Futures.transform(wait, v -> tile(), MoreExecutors.directExecutor());
+            }
+            return Futures.immediateFuture(tile());
         }, TileStore.BACKGROUND));
     }
 

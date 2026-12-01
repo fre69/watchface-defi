@@ -7,6 +7,7 @@ import android.util.Log;
 
 import com.google.android.gms.tasks.Tasks;
 import com.google.android.gms.wearable.Asset;
+import com.google.android.gms.wearable.DataClient;
 import com.google.android.gms.wearable.DataItem;
 import com.google.android.gms.wearable.DataItemBuffer;
 import com.google.android.gms.wearable.DataMap;
@@ -18,6 +19,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Données Home Assistant relayées par l'appli du téléphone (HaLink) :
@@ -76,6 +78,12 @@ public final class HomeData {
 
     public static synchronized void setOnChangeListener(Runnable listener) {
         onChange = listener;
+    }
+
+    /** Retire l'écouteur seulement s'il est encore celui-là (un aperçu détruit ne rend pas le cadran sourd) */
+    public static synchronized void clearOnChangeListener(Runnable listener) {
+        if (onChange == listener)
+            onChange = null;
     }
 
     /** Météo de la maison si elle est récente, sinon null (le cadran garde OHealth) */
@@ -190,12 +198,19 @@ public final class HomeData {
         }
         if (CAR_PATH.equals(path)) {
             DataMap m = DataMapItem.fromDataItem(item).getDataMap();
-            Bitmap picture = loadAsset(ctx, m.getAsset("picture"));
+            Asset asset = m.getAsset("picture");
+            Bitmap picture = loadAsset(ctx, asset);
             synchronized (HomeData.class) {
-                if (picture != null)
-                    carPicture = picture;
-                carPassedAt = m.getLong("passedAt", 0);
-                carLabel = m.getString("label", "");
+                // Photo envoyée mais illisible (pas arrivée à temps) : la vignette, son
+                // heure et sa légende restent celles de la voiture d'avant, sans mélanger
+                // l'ancienne photo et la nouvelle légende. Le prochain envoi (présence,
+                // légende) porte la même pièce jointe et retente la lecture
+                if (asset == null || picture != null) {
+                    if (picture != null)
+                        carPicture = picture;
+                    carPassedAt = m.getLong("passedAt", 0);
+                    carLabel = m.getString("label", "");
+                }
                 carPresent = m.getBoolean("present", false);
             }
             notifyChange();
@@ -213,12 +228,21 @@ public final class HomeData {
             listener.run();
     }
 
+    /**
+     * Délai de 5 s : la lecture se fait sur le fil unique de la DataLayer, une
+     * pièce jointe qui traîne bloquerait sinon les notifications et l'alarme
+     */
     private static Bitmap loadAsset(Context ctx, Asset asset) {
         if (asset == null)
             return null;
-        try (InputStream is = Tasks.await(Wearable.getDataClient(ctx).getFdForAsset(asset))
-                .getInputStream()) {
-            return BitmapFactory.decodeStream(is);
+        try {
+            DataClient.GetFdForAssetResponse r = Tasks.await(
+                    Wearable.getDataClient(ctx).getFdForAsset(asset), 5, TimeUnit.SECONDS);
+            try (InputStream is = r.getInputStream()) {
+                return BitmapFactory.decodeStream(is);
+            } finally {
+                r.release();
+            }
         } catch (Exception e) {
             Log.w(TAG, "Lecture de la photo impossible", e);
             return null;

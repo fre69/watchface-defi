@@ -120,9 +120,9 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
         slots.add(createSlotRanged(COMPL_CALORIES, OHEALTH_CALORIES,
                 0.55f, 0.05f, 0.9f, 0.15f));
 
-        // Fréquence cardiaque
+        // Fréquence cardiaque : pas de repli système (le nombre de pas s'afficherait en bpm)
         slots.add(createSlot(COMPL_HR, OHEALTH_HR,
-                SystemDataSources.DATA_SOURCE_STEP_COUNT,
+                SystemDataSources.NO_DATA_SOURCE,
                 0.25f, 0.18f, 0.75f, 0.25f));
 
         // Météo (conditions)
@@ -158,7 +158,7 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
                         ComplicationType.LONG_TEXT),
                 new DefaultComplicationDataSourcePolicy(
                         OHEALTH_HUMID, ComplicationType.RANGED_VALUE,
-                        SystemDataSources.DATA_SOURCE_STEP_COUNT,
+                        SystemDataSources.NO_DATA_SOURCE,
                         ComplicationType.SHORT_TEXT),
                 new ComplicationSlotBounds(new RectF(0.1f, 0.68f, 0.5f, 0.78f))).build());
 
@@ -202,9 +202,10 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
                         ComplicationType.RANGED_VALUE,
                         ComplicationType.SHORT_TEXT,
                         ComplicationType.LONG_TEXT),
+                // Pas de repli système : le nombre de pas s'afficherait en calories
                 new DefaultComplicationDataSourcePolicy(
                         ohealth, ComplicationType.RANGED_VALUE,
-                        SystemDataSources.DATA_SOURCE_STEP_COUNT,
+                        SystemDataSources.NO_DATA_SOURCE,
                         ComplicationType.SHORT_TEXT),
                 new ComplicationSlotBounds(new RectF(l, t, r, b))).build();
     }
@@ -290,9 +291,12 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
                     if (chip < QUICK_REPLIES.length) {
                         ReplySender.send(DefiWatchFaceService.this, replyId, QUICK_REPLIES[chip]);
                     } else {
+                        // CLEAR_TASK : une saisie quittée par la couronne reste dans sa tâche,
+                        // qui reviendrait telle quelle avec l'ancien destinataire
                         startActivity(new android.content.Intent(DefiWatchFaceService.this, ReplyActivity.class)
                                 .putExtra(ReplyActivity.EXTRA_REPLY_ID, replyId)
-                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+                                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                        | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
                     }
                     renderer.invalidate();
                     return;
@@ -307,9 +311,13 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
                 // (la bulle coupe le texte à 4 lignes, et un cadran ne reçoit pas de glissement)
                 android.app.PendingIntent intent = NotificationHolder.getContentIntent();
                 if (intent == null) {
+                    // CLEAR_TASK : une page quittée par la couronne ou l'extinction reste
+                    // arrêtée dans sa tâche, qui reviendrait sur l'ancienne notification (et
+                    // ses réponses partiraient dans l'ancienne conversation)
                     startActivity(new android.content.Intent(DefiWatchFaceService.this,
                             NotificationReadActivity.class)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                    | android.content.Intent.FLAG_ACTIVITY_CLEAR_TASK));
                     return;
                 }
                 // Notification locale : fermeture (les suivantes gardent la pastille), et
@@ -375,6 +383,9 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
         private Bitmap weatherIcon;
         private Bitmap pictureSrc;
         private Bitmap pictureScaled;
+        private float pictureMaxH;
+        /** En dessous, la photo n'est plus lisible dans la bulle */
+        private static final float PICTURE_MIN_H = 60;
         // Texte de la bulle coupé selon le rond (layoutRoundText)
         private final java.util.ArrayList<String> roundLines = new java.util.ArrayList<>();
         private final float[] roundX = new float[20];
@@ -393,6 +404,12 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
 
         /** Ouverture de la photo agrandie de la voiture (0 : fermée) */
         private long carViewOpenedAt = 0;
+        /**
+         * Écouteur inscrit auprès des données partagées : un seul objet, pour que
+         * onDestroy ne retire que le sien (une instance d'aperçu détruite rendait
+         * sinon le cadran affiché sourd jusqu'au redémarrage du service)
+         */
+        private final Runnable invalidator = this::postInvalidate;
 
         // --- Paints ---
         private final Paint pArcSteps = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -486,20 +503,20 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
             batteryMgr = (BatteryManager) getSystemService(BATTERY_SERVICE);
             initPaints();
             // Afficher la pastille dès réception, sans attendre la minute suivante
-            NotificationHolder.setOnChangeListener(this::postInvalidate);
+            NotificationHolder.setOnChangeListener(invalidator);
             // Données Home Assistant : dernier état gardé par la DataLayer, puis chaque envoi
-            HomeData.setOnChangeListener(this::postInvalidate);
+            HomeData.setOnChangeListener(invalidator);
             HomeData.load(DefiWatchFaceService.this);
             // Témoin de lien téléphone coupé
-            PhoneLink.setOnChangeListener(this::postInvalidate);
+            PhoneLink.setOnChangeListener(invalidator);
             PhoneLink.load(DefiWatchFaceService.this);
         }
 
         @Override
         public void onDestroy() {
-            NotificationHolder.setOnChangeListener(null);
-            HomeData.setOnChangeListener(null);
-            PhoneLink.setOnChangeListener(null);
+            NotificationHolder.clearOnChangeListener(invalidator);
+            HomeData.clearOnChangeListener(invalidator);
+            PhoneLink.clearOnChangeListener(invalidator);
             super.onDestroy();
         }
 
@@ -1073,19 +1090,23 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
                     W * 0.80f, TextUtils.TruncateAt.END).toString();
             c.drawText(title, CX, y(0.235f), pNotifTitle);
 
-            // Picture (photo de la notification)
-            Bitmap picture = scaledPicture(NotificationHolder.getPicture());
-            float contentY = y(0.235f) + 12;
-            if (picture != null) {
-                c.drawBitmap(picture, CX - picture.getWidth() / 2f, contentY, null);
-                contentY += picture.getHeight() + 8;
-            }
-
             // Texte : autant de lignes que la place le permet, jusqu'aux boutons de réponse
             // ou au bouton du bas, chacune aussi large que le rond à sa hauteur
             boolean canReply = NotificationHolder.getReplyId() != null;
             float bottom = canReply ? y(CHIP_Y) - W * CHIP_H / 2f - 6
                     : y(CLOSE_Y) - W * CLOSE_RADIUS - 12;
+            float contentY = y(0.235f) + 12;
+
+            // Photo de la notification, réduite pour laisser deux lignes de texte au-dessus
+            // de la limite (elle passait sous les boutons de réponse et masquait tout le texte)
+            Paint.FontMetrics fm = pNotifText.getFontMetrics();
+            float maxH = bottom - contentY - 8 - 2 * (fm.descent - fm.ascent);
+            Bitmap picture = scaledPicture(NotificationHolder.getPicture(), maxH);
+            if (picture != null) {
+                c.drawBitmap(picture, CX - picture.getWidth() / 2f, contentY, null);
+                contentY += picture.getHeight() + 8;
+            }
+
             layoutRoundText(NotificationHolder.getText(), contentY, bottom);
             for (int i = 0; i < roundLines.size(); i++)
                 c.drawText(roundLines.get(i), roundX[i], roundBase[i], pNotifText);
@@ -1204,10 +1225,21 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
                 chipBounds(i);
                 float gx = W * CHIP_GAP / 2f, gy = chipRect.height() * 0.4f;
                 if (x >= chipRect.left - gx && x <= chipRect.right + gx
-                        && y >= chipRect.top - gy && y <= chipRect.bottom + gy)
+                        && y >= chipRect.top - gy && y <= Math.min(chipRect.bottom + gy, replyCloseSplitY()))
                     return i;
             }
             return -1;
+        }
+
+        /**
+         * Partage des zones d'appui élargies des réponses et du bouton du bas, qui se
+         * recouvraient : à mi-chemin entre le bas des boutons de réponse et le haut
+         * visible de l'anneau. Un appui sur le haut du › / ✕ envoyait « Non » ou « OK »
+         */
+        private float replyCloseSplitY() {
+            float chipBottom = y(CHIP_Y) + W * CHIP_H / 2f;
+            float closeTop = y(CLOSE_Y) - W * CLOSE_RADIUS - 5;
+            return (chipBottom + closeTop) / 2f;
         }
 
         /** Bouton ✕ (› si next), cerclé de la part du temps d'affichage restante (1 → 0) */
@@ -1230,25 +1262,36 @@ public class DefiWatchFaceService extends ListenableWatchFaceService {
 
         /** Zone d'appui du bouton ✕, plus large que son dessin pour un doigt */
         boolean isOnCloseButton(int x, int y) {
+            // Rangée de réponses affichée : au-dessus du partage, l'appui est à elle
+            if (NotificationHolder.getReplyId() != null
+                    && NotificationHolder.getReplyState() == NotificationHolder.REPLY_NONE
+                    && y <= replyCloseSplitY())
+                return false;
             float dx = x - CX, dy = y - y(CLOSE_Y);
             float hit = W * CLOSE_RADIUS * 2f;
             return dx * dx + dy * dy <= hit * hit;
         }
 
-        /** Photo redimensionnée une seule fois par notification (pas à chaque image) */
-        private Bitmap scaledPicture(Bitmap picture) {
-            if (picture == null)
+        /**
+         * Photo redimensionnée une seule fois par notification et par place disponible
+         * (pas à chaque image), maxH de haut au plus. Trop peu de place : pas de photo
+         * dans la bulle, la page de lecture la montre
+         */
+        private Bitmap scaledPicture(Bitmap picture, float maxH) {
+            if (picture == null || maxH < PICTURE_MIN_H)
                 return null;
-            if (picture != pictureSrc) {
-                float drawH = 200;
+            if (picture != pictureSrc || maxH != pictureMaxH) {
+                float drawH = Math.min(200, maxH);
                 float drawW = picture.getWidth() * (drawH / picture.getHeight());
                 // Limiter la largeur à 75% de l'écran
                 if (drawW > W * 0.75f) {
                     drawW = W * 0.75f;
                     drawH = picture.getHeight() * (drawW / picture.getWidth());
                 }
-                pictureScaled = Bitmap.createScaledBitmap(picture, (int) drawW, (int) drawH, true);
+                pictureScaled = Bitmap.createScaledBitmap(picture, Math.max(1, (int) drawW),
+                        Math.max(1, (int) drawH), true);
                 pictureSrc = picture;
+                pictureMaxH = maxH;
             }
             return pictureScaled;
         }

@@ -81,6 +81,16 @@ et les envoie à la montre via la **Wearable DataLayer API** (`play-services-wea
   fois (WhatsApp, désinstallé de la montre le 2026-10-19 : les réponses rapides le remplacent). Même appli + titre + texte = une seule entrée,
   qui garde l'action de la copie locale (appui = WhatsApp de la montre) ; un doublon arrivé jusqu'à
   2 min après la lecture de son jumeau est absorbé. Effacer une copie retire l'entrée
+- **Republication ≠ nouveau message** (01/12/2026) : le téléphone envoie `posted`, l'heure du
+  dernier message (`time` du dernier élément de `EXTRA_MESSAGES`, sinon `when`), et ne renvoie pas
+  une notif identique au dernier envoi (même contenu, même `posted`). Montre (`NotificationHolder.set`) :
+  même clé et même contenu = republication tant que le message attend ou s'affiche, quel que soit
+  `posted` (une appli qui reconstruit sa notif sans `setWhen` a un `when` neuf) ; une fois lu, même
+  `posted` = republication sans limite d'âge, `posted` différent = nouveau message. Une republication
+  est fusionnée sur place (la bulle garde son entrée) et n'allume pas l'écran
+- Téléphone : envois, suppressions et purge passent par **un seul fil** (`SENDER`), dans l'ordre des
+  événements (un envoi lent, avec photo, recréait l'élément d'une notif déjà annulée) ; la purge lit
+  les éléments DataLayer avant les notifications actives
 - Notification lue ou effacée (téléphone, ou notif locale de la montre) : retirée de la file
   **sans allumer l'écran**, et sa bulle se ferme si elle était affichée. Clés préfixées
   `phone:` / `local:`
@@ -264,7 +274,9 @@ montre était cassée par PKCE (`Code verifier required`, correctif home-assista
   dans une seule préférence `tile_entities`, `entity_id | nom | couleur` par ligne, lue par
   `HaLink.parseTileEntities`). Couleur (`HaLink.TILE_COLORS`) : fond d'une action ou d'une entité
   allumée, à la place du jaune ; **rouge = action sensible**, lancée seulement au second appui dans
-  les 4 s (« Sûr ? », `TileStore.confirm`). Ex. : `script.urgence_montre | Urgence | rouge`, qui
+  les 4 s (« Sûr ? », `TileStore.confirm`) ; son identifiant cliquable est `r:<entity_id>` (et non
+  `e:`), pour que la confirmation tienne même dans un processus neuf, mémoire vide (redémarrage du
+  matin) ; entités illisibles, tout bouton demande confirmation. Ex. : `script.urgence_montre | Urgence | rouge`, qui
   déclenche l'automatisation du bouton jaune 1 de la télécommande (`Q:\scripts.yaml`) ; un capteur
   (`binary_sensor`) ne s'actionne pas depuis la tuile ; l'icône vient de l'attribut `icon` de
   l'entité (cf. « Icônes » plus bas), d'où `icon: mdi:alarm-light` sur le script. Puis
@@ -329,12 +341,21 @@ montre était cassée par PKCE (`Code verifier required`, correctif home-assista
   parle et envoyé dès qu'on se tait, sans l'écran de Gboard et son ✓ ; ✎ saisie du système
   (dictée ou clavier, modifiable avant envoi) pour corriger ; ↺ nouvelle conversation (écran vidé,
   `/ha/assist/new` : le téléphone oublie le `conversation_id`).
+  Questions numérotées : la montre envoie « n⏎texte », le téléphone renvoie n en tête de la réponse,
+  la montre ignore une réponse d'une autre question (en retard après le délai ou un ↺) ; après ↺,
+  le téléphone ne rappelle plus la montre pour les pipelines en cours. ⚠️ Installer les deux APK
+  ensemble : un ancien téléphone poserait « n⏎texte » tel quel à HA.
   `singleTask` : relancer Assist (tuile, bouton) reprend la page ouverte (`onNewIntent` → dictée)
   au lieu d'en empiler une nouvelle. ⚠️ **Jamais de filtre `ASSIST` / `VOICE_ASSIST`** (retiré le
   16/11/2026) : avec deux activités candidates, l'appui long sur le bouton ouvre un sélecteur à chaque
   fois, et Gemini (`com.google.android.wearable.assistant`, titulaire du rôle `ASSISTANT`) n'y figure
   pas. Assist HA se lance par le 🎤 des Raccourcis ou la liste des applis.
-- Téléphone éteint ou sans réseau : les tuiles gardent la dernière valeur et affichent « 📵 ».
+- Téléphone éteint ou sans réseau : les tuiles gardent la dernière valeur et affichent « 📵 »
+  (`TileStore.linkChanged`, appelé quand `PhoneLink.isDown()` change, les redessine toutes).
+- Lien HA côté téléphone : un affichage de tuile ou une commande relance aussitôt la connexion si
+  aucun socket n'est ouvert (sans attendre le recul de 5 min), sauf après un jeton refusé. Un
+  `entity_id` mal formé dans les réglages est écarté de `subscribe_entities` (HA refuserait tout
+  l'abonnement) et signalé dans le statut de l'appli.
 - ⚠️ **Toute lecture de la DataLayer a un délai** (`Tasks.await(…, 5 s)`) : les tuiles partagent un seul
   fil (`TileStore.BACKGROUND`), et une pièce jointe pas encore arrivée (l'image d'une ancienne tuile
   Caméra) les bloquait toutes, sans erreur.
