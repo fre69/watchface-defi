@@ -16,3 +16,5 @@ screenshot*.png
 # .claude/* ignore le CONTENU du dossier, ce qui permet à la négation de marcher.
 .claude/*
 !.claude/settings.json
+# Règles conditionnelles (chargées avec les fichiers visés, renvoyées par CLAUDE.md)
+!.claude/rules/
